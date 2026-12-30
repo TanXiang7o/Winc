@@ -11,6 +11,9 @@
 #       Compile release binaries locally and bundle target/release/bundle/winc.app.
 #   install [--no-build] [--force-quit]
 #       Build (unless --no-build), back up /Applications/winc.app, and install the new bundle.
+#   install-bin <dir> [--force-quit]
+#       Patch an existing /Applications/winc.app (e.g. official Winc) with cross-compiled
+#       winc & winc-pty binaries downloaded from GitHub Actions (no local Rust needed).
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -56,6 +59,11 @@ Subcommands:
   install [--no-build] [--force-quit]
       Build winc.app (unless --no-build is passed), back up any existing
       ${INSTALL_DEST} to /tmp/winc.app.backup.<timestamp>, and install the new bundle.
+
+  install-bin <dir> [--force-quit]
+      Replace binaries inside an existing /Applications/winc.app (or Winc.app) with
+      winc & winc-pty from a GitHub Actions 'winc-tabs-bin-*' artifact directory,
+      disable official Sparkle update feed, re-sign ad-hoc, and clear quarantine.
 
 Options:
   --sync-only    Only sync & rebase Git branches (no local Rust toolchain required).
@@ -204,6 +212,57 @@ run_install() {
   fi
 }
 
+run_install_bin() {
+  local bin_dir="$1"
+  local force_quit="$2"
+
+  require_macos
+  [[ -d "$bin_dir" ]] || die "binary directory not found: ${bin_dir}"
+  [[ -f "${bin_dir}/winc" ]] || die "missing '${bin_dir}/winc'"
+  [[ -f "${bin_dir}/winc-pty" ]] || die "missing '${bin_dir}/winc-pty'"
+
+  local app_dest="$INSTALL_DEST"
+  if [[ ! -d "$app_dest" && -d "/Applications/Winc.app" ]]; then
+    app_dest="/Applications/Winc.app"
+  fi
+  [[ -d "$app_dest" ]] || die "existing Winc app not found at /Applications/winc.app or /Applications/Winc.app; install official Winc first"
+
+  ensure_winc_not_running "$force_quit"
+
+  local timestamp backup_path plist
+  timestamp="$(date '+%Y%m%d-%H%M%S')"
+  backup_path="/tmp/winc.app.backup.${timestamp}"
+
+  log "Backing up existing ${app_dest} to ${backup_path}..."
+  ditto "$app_dest" "$backup_path"
+
+  log "Installing cross-compiled binaries into ${app_dest}..."
+  cp "${bin_dir}/winc" "${app_dest}/Contents/MacOS/winc"
+  cp "${bin_dir}/winc-pty" "${app_dest}/Contents/MacOS/winc-pty"
+  chmod +x "${app_dest}/Contents/MacOS/winc" "${app_dest}/Contents/MacOS/winc-pty"
+
+  plist="${app_dest}/Contents/Info.plist"
+  if [[ -f "$plist" ]]; then
+    /usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Delete :WincUpdateFeeds" "$plist" >/dev/null 2>&1 || true
+    if [[ -f "${bin_dir}/VERSION" ]]; then
+      local ver
+      ver="$(tr -d '[:space:]' < "${bin_dir}/VERSION")"
+      if [[ -n "$ver" ]]; then
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${ver}" "$plist" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+
+  xattr -dr com.apple.quarantine "$app_dest" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$app_dest"
+  codesign --verify --deep --strict "$app_dest"
+
+  log "Patched ${app_dest} successfully!"
+  log "Backup saved at: ${backup_path}"
+  log "Rollback command: rm -rf '${app_dest}' && ditto '${backup_path}' '${app_dest}'"
+}
+
 run_sync() {
   local sync_only="$1"
   local do_push="$2"
@@ -330,6 +389,21 @@ main() {
         shift
       done
       run_install "$no_build" "$force_quit"
+      ;;
+    install-bin)
+      (($# >= 1)) || die "install-bin requires <dir> containing winc and winc-pty"
+      local bin_dir="$1"
+      shift
+      local force_quit=false
+      while (($# > 0)); do
+        case "$1" in
+          --force-quit) force_quit=true ;;
+          -h|--help) usage; exit 0 ;;
+          *) die "unknown option for install-bin: $1" ;;
+        esac
+        shift
+      done
+      run_install_bin "$bin_dir" "$force_quit"
       ;;
     sync)
       local sync_only=false

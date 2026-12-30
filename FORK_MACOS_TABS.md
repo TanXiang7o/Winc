@@ -19,6 +19,14 @@
 
 ### 方式一：无需本地装 Rust，走 GitHub Actions 云端自动打包（推荐）
 
+云端工作流 [`.github/workflows/fork-macos-release.yml`](.github/workflows/fork-macos-release.yml) 采用与官方一致的 **Ubuntu 交叉编译 + macOS 打包** 两段式方案：
+- **Compile（`ubuntu-24.04`，秒启动）**：跑 `cargo fmt`、`cargo test`、`cargo clippy --target aarch64-apple-darwin` 并交叉编译 macOS 二进制，立即产出 `winc-tabs-bin-arm64` Artifact；
+- **Package（`macos-26`）**：下载编好的二进制直接打包 `.dmg`；如果碰上 GitHub 公共 macOS 池排队超时，你依然可以直接下载上一步的 `winc-tabs-bin-arm64` 解压后一键替换已安装的官方 Winc：
+
+```bash
+./scripts/sync-and-build-macos.sh install-bin ~/Downloads/winc-tabs-bin-arm64
+```
+
 官方 `DEEIX-AI/Winc` 发布新稳定版（如 `v0.4.1`）后，在本机仓库目录执行：
 
 ```bash

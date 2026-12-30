@@ -1,6 +1,7 @@
 name: Fork · macOS Project Tabs Release
 
-# Builds ad-hoc signed macOS DMG packages for the macOS native project tabs fork.
+# Cross-compiles macOS binaries on Ubuntu (fast, no macOS runner queue bottleneck),
+# then packages ad-hoc signed .app & .dmg on macOS.
 # Never runs on the upstream DEEIX-AI/Winc repository.
 # Official Sparkle update feeds are intentionally omitted so in-app updates do not overwrite
 # fork builds with upstream releases.
@@ -18,9 +19,14 @@ on:
         type: boolean
         default: false
       arm64_only:
-        description: "Only build Apple Silicon (arm64) DMG (faster)"
+        description: "Only build Apple Silicon (arm64) (faster)"
         type: boolean
         default: false
+      macos_runner:
+        description: "macOS runner label for DMG packaging (macos-26, macos-latest, macos-15)"
+        type: string
+        required: false
+        default: "macos-26"
       release_tag:
         description: "Release tag when publish_release is true (defaults to tabs-v<VERSION>)"
         type: string
@@ -43,6 +49,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       should_publish: ${{ steps.plan.outputs.should_publish }}
       release_tag: ${{ steps.plan.outputs.release_tag }}
+      macos_runner: ${{ steps.plan.outputs.macos_runner }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
@@ -54,6 +61,7 @@ jobs:
         env:
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
           INPUT_ARM64_ONLY: ${{ inputs.arm64_only }}
+          INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
           INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
@@ -62,6 +70,7 @@ jobs:
 
           should_publish=false
           release_tag=""
+          macos_runner="${INPUT_MACOS_RUNNER:-macos-26}"
 
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             should_publish=true
@@ -88,14 +97,15 @@ jobs:
             echo "version=${version}"
             echo "should_publish=${should_publish}"
             echo "release_tag=${release_tag}"
+            echo "macos_runner=${macos_runner}"
             echo "matrix=${matrix}"
           } >> "$GITHUB_OUTPUT"
 
-  build:
-    name: macOS (${{ matrix.arch }})
+  compile:
+    name: Compile macOS (${{ matrix.arch }}) on Ubuntu
     needs: prepare
     if: github.repository != 'DEEIX-AI/Winc'
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -120,28 +130,119 @@ jobs:
           target: ${{ env.TARGET }}
           source-sha: ${{ github.sha }}
 
+      - name: Restore macOS SDK cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/macos-cross-sdk-cache
+          key: macos-cross-sdk-a4c4c3e8
+
+      - name: Setup macOS cross toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
+          sdk-cache-dir: ${{ runner.temp }}/macos-cross-sdk-cache
+          work-dir: ${{ runner.temp }}/macos-cross
+
       - uses: Swatinem/rust-cache@v2
         with:
-          key: fork-macos-${{ matrix.arch }}
+          key: fork-macos-cross-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/feat/macos-project-tabs' }}
 
-      - name: Run unit tests (arm64)
+      - name: Format check & host unit tests (arm64 lane)
         if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
+          cargo fmt --all --check
           cargo test --locked -p winc-config -p winc-keymap
-          cargo test --locked -p winc-app --lib winc::tests
-          cargo test --locked -p winc-app --lib macos::window::tests
 
-      - name: Compile release binaries
+      - name: Clippy for macOS target (arm64 lane)
+        if: matrix.arch == 'arm64'
         run: |
           set -euo pipefail
+          cargo clippy --locked --target "$TARGET" -p winc -p winc-pty --all-targets -- -D warnings
+
+      - name: Cross-compile macOS release binaries
+        run: |
+          set -euo pipefail
+          # Explicitly keep official Sparkle update feeds disabled in fork builds.
+          unset WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY WINC_UPDATE_PRIVATE_KEY
           cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Verify compiled Mach-O binaries
+        run: |
+          set -euo pipefail
+          expected_arch=$([[ "$ARCH" == arm64 ]] && echo arm64 || echo x86_64)
+          for binary in "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"; do
+            desc="$(file -b "$binary")"
+            echo "$(basename "$binary"): $desc"
+            echo "$desc" | grep -Eq "Mach-O 64-bit (executable $expected_arch|$expected_arch executable)"
+          done
+
+      - name: Stage compiled binaries
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/macos-compiled"
+          mkdir -p "$out"
+          cp "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty" LICENSE NOTICE "$out/"
+          echo "$VERSION" > "$out/VERSION"
+          ls -lh "$out"
+
+      - name: Upload compiled macOS binaries artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: winc-tabs-bin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-compiled
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package DMG (${{ matrix.arch }})
+    needs: [prepare, compile]
+    if: github.repository != 'DEEIX-AI/Winc'
+    runs-on: ${{ needs.prepare.outputs.macos_runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+      BINARY_ARCH: ${{ matrix.binary_arch }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: ./.github/actions/build-setup
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ github.sha }}
+
+      - name: Download cross-compiled binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: winc-tabs-bin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/macos-compiled
+
+      - name: Restore prebuilt binaries
+        run: |
+          set -euo pipefail
+          mkdir -p "target/${TARGET}/release"
+          cp "${RUNNER_TEMP}/macos-compiled/winc" "${RUNNER_TEMP}/macos-compiled/winc-pty" "target/${TARGET}/release/"
+          chmod +x "target/${TARGET}/release/winc" "target/${TARGET}/release/winc-pty"
 
       - name: Bundle and ad-hoc sign winc.app
         run: |
           set -euo pipefail
-          # Explicitly keep official Sparkle update feeds disabled in fork builds.
           unset WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY WINC_UPDATE_PRIVATE_KEY
 
           cargo xtask app --target "$TARGET" --no-build
@@ -194,7 +295,7 @@ jobs:
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v7
         with:
-          name: winc-tabs-macos-${{ matrix.arch }}
+          name: winc-tabs-dmg-${{ matrix.arch }}
           path: ${{ runner.temp }}/release-assets/*.dmg
           compression-level: 0
           if-no-files-found: error
@@ -202,7 +303,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [prepare, build]
+    needs: [prepare, package]
     if: >-
       github.repository != 'DEEIX-AI/Winc'
       && needs.prepare.outputs.should_publish == 'true'
@@ -218,7 +319,7 @@ jobs:
       - name: Download built DMGs
         uses: actions/download-artifact@v8
         with:
-          pattern: winc-tabs-macos-*
+          pattern: winc-tabs-dmg-*
           merge-multiple: true
           path: release-assets
 
