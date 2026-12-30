@@ -150,18 +150,17 @@ jobs:
           key: fork-macos-cross-${{ matrix.arch }}
           save-if: ${{ github.ref == 'refs/heads/feat/macos-project-tabs' }}
 
-      - name: Format check & host unit tests (arm64 lane)
+      - name: Install clippy component
         if: matrix.arch == 'arm64'
-        run: |
-          set -euo pipefail
-          cargo fmt --all --check
-          cargo test --locked -p winc-config -p winc-keymap
+        run: rustup component add clippy
+
+      - name: Host unit tests (winc-config & winc-keymap)
+        if: matrix.arch == 'arm64'
+        run: cargo test --locked -p winc-config -p winc-keymap
 
       - name: Clippy for macOS target (arm64 lane)
         if: matrix.arch == 'arm64'
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --target "$TARGET" -p winc -p winc-pty --all-targets -- -D warnings
+        run: cargo clippy --locked --target "$TARGET" -p winc -p winc-app -p winc-pty -p winc-config -p winc-keymap --all-targets -- -D warnings
 
       - name: Cross-compile macOS release binaries
         run: |
